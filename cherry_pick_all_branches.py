@@ -237,7 +237,7 @@ def open_pdf(pdf_file):
         return False
 
 
-def handle_tex_files():
+def handle_tex_files(branch=None):
     """Compile & verify cv.tex (if modified), and stage cv.pdf."""
     tex_files = get_modified_tex_files()
 
@@ -256,7 +256,8 @@ def handle_tex_files():
         success, pdf_file = compile_tex_file(tex_file)
 
         if not success:
-            response = input(f"Compilation failed for {tex_file}. Continue anyway? (y/n): ").strip().lower()
+            branch_info = f" for branch '{branch}'" if branch else ""
+            response = input(f"Compilation failed for {tex_file}{branch_info}. Continue anyway? (y/n): ").strip().lower()
             if response != 'y':
                 return False
             continue
@@ -295,7 +296,8 @@ def handle_tex_files():
                     if success and pdf_file:
                         open_pdf(pdf_file)
                         continue
-                    print("Compilation failed. You may need to fix issues manually.")
+                    branch_info = f" for branch '{branch}'" if branch else ""
+                    print(f"Compilation failed{branch_info}. You may need to fix issues manually.")
                     continue
 
                 response = input("Continue without fixing? (y/n): ").strip().lower()
@@ -310,7 +312,8 @@ def handle_tex_files():
                 if success and pdf_file:
                     open_pdf(pdf_file)
                     continue
-                print("Compilation failed. Please fix cv.tex manually.")
+                branch_info = f" for branch '{branch}'" if branch else ""
+                print(f"Compilation failed{branch_info}. Please fix cv.tex manually.")
 
             else:
                 print("Please enter 'y' (yes), 'n' (no), or 'retry'")
@@ -326,7 +329,7 @@ def tex_for_pdf(pdf_path: Path):
     return candidate if candidate.exists() and candidate.name.lower() == TARGET_TEX_NAME else None
 
 
-def handle_conflicted_pdfs():
+def handle_conflicted_pdfs(branch=None):
     """If cv.pdf is conflicted, try regenerating it from cv.tex first (and stage cv.pdf)."""
     conflicted = get_conflicted_files()
     conflicted_pdfs = [f for f in conflicted if f.lower().endswith('.pdf') and is_target_pdf(f)]
@@ -359,7 +362,8 @@ def handle_conflicted_pdfs():
             print(f"Regenerating from: {tex_path}")
             success, built_pdf = compile_tex_file(str(tex_path))
             if not success or not built_pdf:
-                resp = input("Compilation failed. Fix cv.tex and type 'retry', or 'skip' to handle manually, or 'abort': ").strip().lower()
+                branch_info = f" for branch '{branch}'" if branch else ""
+                resp = input(f"Compilation failed{branch_info}. Fix cv.tex and type 'retry', or 'skip' to handle manually, or 'abort': ").strip().lower()
                 if resp == 'retry':
                     continue
                 if resp == 'abort':
@@ -445,6 +449,25 @@ def cherry_pick_commits(branch, commits):
         print(f"Error: Could not checkout branch '{branch}': {error_msg}")
         return False, 'checkout_failed'
 
+    remote_ref = f"origin/{branch}"
+    _, _, remote_exists = run_git_command(['rev-parse', '--verify', remote_ref], check=False)
+    if remote_exists:
+        behind_out, _, _ = run_git_command(['rev-list', '--count', f'HEAD..{remote_ref}'], check=False)
+        ahead_out, _, _ = run_git_command(['rev-list', '--count', f'{remote_ref}..HEAD'], check=False)
+        behind = int(behind_out.strip() or 0)
+        ahead = int(ahead_out.strip() or 0)
+        if behind > 0 and ahead == 0:
+            print(f"Branch '{branch}' is {behind} commit(s) behind {remote_ref}, fast-forwarding...")
+            _, ff_err, ff_ok = run_git_command(['merge', '--ff-only', remote_ref], check=False)
+            if ff_ok:
+                print(f"✓ Fast-forwarded '{branch}' to {remote_ref}")
+            else:
+                print(f"✗ Fast-forward failed: {ff_err}")
+                return False, 'checkout_failed'
+        elif behind > 0 and ahead > 0:
+            print(f"✗ Branch '{branch}' has diverged from {remote_ref} ({ahead} ahead, {behind} behind). Skipping.")
+            return False, 'checkout_failed'
+
     all_applied = True
     for commit in commits:
         output, _, _ = run_git_command(['branch', '--contains', commit['hash']])
@@ -476,7 +499,7 @@ def cherry_pick_commits(branch, commits):
         tex_files = get_modified_tex_files()
         if tex_files:
             print(f"\n⚠  {TARGET_TEX_NAME} modified during cherry-pick: {len(tex_files)} file(s)")
-            if not handle_tex_files():
+            if not handle_tex_files(branch):
                 print("Warning: LaTeX file handling was aborted, but cherry-pick succeeded.")
                 print("You may need to manually compile and commit cv.pdf.")
 
@@ -491,21 +514,25 @@ def cherry_pick_commits(branch, commits):
         print("\nGit status:")
         print(status_out)
 
-        if not handle_conflicted_pdfs():
+        if not handle_conflicted_pdfs(branch):
             return False, 'conflict'
 
         if not check_conflicts():
-            if not handle_tex_files():
+            if not handle_tex_files(branch):
                 print("LaTeX handling was aborted.")
                 return False, 'conflict'
 
-            c_out, c_err, c_ok = run_git_command(['cherry-pick', '--continue'], check=False)
+            c_out, c_err, c_ok = run_git_command(['cherry-pick', '--continue', '--no-edit'], check=False)
             if c_ok:
                 print("✓ Cherry-pick continued successfully")
                 return True, 'success'
             error_msg = c_err if c_err else c_out
             print(f"Error continuing cherry-pick: {error_msg}")
 
+        return False, 'conflict'
+
+    if 'cherry-pick is already in progress' in stdout or 'cherry-pick is already in progress' in stderr:
+        print(f"\n⚠ Cherry-pick already in progress on branch '{branch}' (interrupted earlier).")
         return False, 'conflict'
 
     error_msg = stderr if stderr else stdout
@@ -519,24 +546,24 @@ def cherry_pick_commits(branch, commits):
     return False, 'failed'
 
 
-def wait_for_resolution():
+def wait_for_resolution(branch=None):
     """Wait for user to resolve conflicts, but try cv.pdf regeneration first."""
     while True:
-        if not handle_conflicted_pdfs():
+        if not handle_conflicted_pdfs(branch):
             print("Aborting after PDF handling.")
             run_git_command(['cherry-pick', '--abort'], check=False)
             return False
 
         if check_conflicts():
             print("\nConflicts still detected (likely non-PDF and/or conflicted cv.tex).")
-            print("Resolve remaining conflicts, stage them (git add), then continue.")
-            response = input("\nHave you resolved the remaining conflicts? (y/n/status/abort): ").strip().lower()
+            print("Resolve remaining conflicts, then confirm.")
+            response = input("\nHave you resolved the remaining conflicts? (y/skip/status): ").strip().lower()
             if response == 'status':
                 status_out, _, _ = run_git_command(['status'], check=False)
                 print(status_out)
                 continue
-            if response == 'abort':
-                print("Aborting cherry-pick...")
+            if response == 'skip':
+                print("Skipping branch, aborting cherry-pick...")
                 run_git_command(['cherry-pick', '--abort'], check=False)
                 return False
             if response != 'y':
@@ -546,6 +573,10 @@ def wait_for_resolution():
                 print("Warning: Conflicts still detected. Please resolve them before continuing.")
                 continue
 
+            add_out, add_err, add_ok = run_git_command(['add', '-u'], check=False)
+            if not add_ok:
+                print(f"Warning: git add -u failed: {add_err or add_out}")
+
         git_dir_output, _, _ = run_git_command(['rev-parse', '--git-dir'])
         git_dir = Path(git_dir_output)
         if not (git_dir / 'CHERRY_PICK_HEAD').exists():
@@ -554,13 +585,21 @@ def wait_for_resolution():
             if response != 'y':
                 return False
 
-        if not handle_tex_files():
+        staged_out, _, _ = run_git_command(['diff', '--cached', '--name-only'], check=False)
+        if not staged_out.strip():
+            add_out, add_err, add_ok = run_git_command(['add', '-u'], check=False)
+            if add_ok and staged_out != run_git_command(['diff', '--cached', '--name-only'], check=False)[0]:
+                print("✓ Re-staged resolved files with git add -u")
+            elif not add_ok:
+                print(f"Warning: git add -u failed: {add_err or add_out}")
+
+        if not handle_tex_files(branch):
             print("LaTeX file handling was aborted.")
             response = input("Continue with cherry-pick anyway? (y/n): ").strip().lower()
             if response != 'y':
                 return False
 
-        stdout, stderr, success = run_git_command(['cherry-pick', '--continue'], check=False)
+        stdout, stderr, success = run_git_command(['cherry-pick', '--continue', '--no-edit'], check=False)
         if success:
             print("✓ Cherry-pick continued successfully")
             return True
@@ -622,7 +661,7 @@ Examples:
         sys.exit(1)
 
     state = None
-    if args.resume or os.path.exists(args.state_file):
+    if os.path.exists(args.state_file):
         state = load_state(args.state_file)
         if state:
             print("Resuming from saved state...")
@@ -637,13 +676,16 @@ Examples:
             print(f"Original branch: {state.get('original_branch', 'unknown')}")
             print(f"Remaining branches: {len(state['remaining_branches'])}")
 
-            response = input("\nContinue? (y/n): ").strip().lower()
-            if response != 'y':
-                print("Aborted.")
-                sys.exit(0)
+            if not args.resume:
+                response = input("\nContinue? (y/n): ").strip().lower()
+                if response != 'y':
+                    print("Aborted.")
+                    sys.exit(0)
 
     if has_uncommitted_changes() and not is_rebase_in_progress():
         print("Warning: You have uncommitted changes.")
+        status_out, _, _ = run_git_command(['status'], check=False)
+        print(status_out)
         response = input("Continue anyway? (y/n): ").strip().lower()
         if response != 'y':
             print("Aborted. Please commit or stash your changes first.")
@@ -715,6 +757,23 @@ Examples:
     skipped = 0
     failed = 0
 
+    git_dir_output, _, _ = run_git_command(['rev-parse', '--git-dir'])
+    git_dir = Path(git_dir_output)
+    if (git_dir / 'CHERRY_PICK_HEAD').exists():
+        current_branch = get_current_branch()
+        print(f"\n⚠ Detected in-progress cherry-pick on branch '{current_branch}'.")
+        print("Resuming conflict resolution...")
+        if wait_for_resolution(current_branch):
+            processed += 1
+            if branches and branches[0] == current_branch:
+                branches.pop(0)
+        else:
+            print(f"\nSkipping branch '{current_branch}' after abort.")
+            failed_branches.append(current_branch)
+            if branches and branches[0] == current_branch:
+                branches.pop(0)
+            failed += 1
+
     while branches:
         branch = branches[0]
 
@@ -726,7 +785,7 @@ Examples:
             processed += 1
             branches.pop(0)
         elif reason == 'conflict':
-            if wait_for_resolution():
+            if wait_for_resolution(branch):
                 processed += 1
                 branches.pop(0)
             else:
